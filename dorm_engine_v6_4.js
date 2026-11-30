@@ -85,7 +85,7 @@
     }
 
     const userRoomId = extractRoomId(user && user.dorm) || "407";
-    const userCredits = Math.max(0, parseNum(user && user.credits, 0));
+    let userCredits = Math.max(0, parseNum(user && user.credits, 0));
     const userPoints = Math.max(0, parseNum(user && user.points, 0));
     const defaultUserScore = userPoints > 0 ? userPoints : (userCredits > 0 ? userCredits * 5 : 0);
 
@@ -200,13 +200,16 @@
       u.isUser = true;
       u.alive = true;
       if (u.score == null) u.score = defaultUserScore;
-      u.creditsNum = userCredits;
-      u.sub = userCredits + " H.phần";
+      if (u.creditsNum == null || u.creditsNum < 0 || u.creditsNum > Math.min(100, userCredits + 5)) {
+        u.creditsNum = userCredits;
+      }
+      u.sub = u.creditsNum + " H.phần";
       if (!u.explicit) u.note = "Phòng đơn của bạn.";
       u.explicit = true;
     }
 
     const userScore = map[userRoomId].score;
+    userCredits = map[userRoomId].creditsNum;
 
     // Synchronize total alive count deterministically
     const explicitDeadCount = order.filter(function (id) { return !map[id].alive; }).length;
@@ -275,19 +278,38 @@
       rm.sub = rm.creditsNum + " H.phần";
     });
 
-        // 3) Khóa trần phòng tự sinh dưới nhóm Top 1–3 mà AI khai báo (tránh filler cướp hạng Top)
-    const explicitTopCandidates = explicitAliveNPCs
-      .map(function (id) { return map[id]; })
-      .filter(function (rm) { return (rm.score || 0) >= userScore && (rm.score || 0) > 0; })
-      .sort(function (a, b) { return (b.score || 0) - (a.score || 0); })
-      .slice(0, 3);
+        // 3) Khóa trần phòng tự sinh — bảo toàn Top 1-3 & NPC quen mà AI khai báo
+    const isEarlyCap = userCredits <= 3;
 
-    let fillerMaxScore;
-    if (explicitTopCandidates.length > 0) {
-      const lowestTop = explicitTopCandidates[explicitTopCandidates.length - 1].score || ceilingScore;
-      fillerMaxScore = Math.max(minScore, lowestTop - (lowestTop - minScore >= 2 ? 1 : 0));
+    const explicitAboveList = explicitAliveNPCs
+      .map(function (id) { return map[id]; })
+      .filter(function (rm) {
+        return rm.score > userScore || (rm.score === userScore && (rm.creditsNum || 0) >= userCredits);
+      })
+      .sort(function (a, b) { return (b.score || 0) - (a.score || 0); });
+
+    const explicitBelowList = explicitAliveNPCs
+      .map(function (id) { return map[id]; })
+      .filter(function (rm) {
+        return rm.score < userScore || (rm.score === userScore && (rm.creditsNum || 0) < userCredits);
+      })
+      .sort(function (a, b) { return (b.score || 0) - (a.score || 0); });
+
+    // Nếu AI đã khai báo đủ >= 3 NPC dẫn đầu trên User: khóa phòng tự sinh nằm DƯỚI NPC thấp nhất trong nhóm đó (giữ nguyên #1-#3 & #4)
+    // Nếu AI lỡ quên gửi Top 1-3 (chỉ gửi 1-2 NPC như P.208): mở trần theo naturalCap để phòng tự sinh lấp #1-#3 chứ không tự phong P.208 lên #1
+    let upperFillerMax;
+    if (explicitAboveList.length >= 3) {
+      const lowestAbove = explicitAboveList[explicitAboveList.length - 1].score || ceilingScore;
+      upperFillerMax = Math.max(userScore, lowestAbove - (lowestAbove - userScore >= 2 ? 1 : 0));
     } else {
-      fillerMaxScore = ceilingScore;
+      upperFillerMax = Math.max(naturalCap - 2, ceilingScore, userScore + 2);
+    }
+
+    // Trần cho phòng tự sinh nằm DƯỚI User (giữ nguyên Top 2-3 mà AI khai báo khi User lên #1 ở GĐ1+)
+    let lowerFillerMax = userScore > minScore ? userScore - 1 : userScore;
+    if (explicitBelowList.length >= 2) {
+      const lowestTopBelow = explicitBelowList[Math.min(2, explicitBelowList.length) - 1].score;
+      lowerFillerMax = Math.max(minScore, Math.min(lowerFillerMax, lowestTopBelow - (lowestTopBelow - minScore >= 2 ? 1 : 0)));
     }
 
     // 4) Phân phối điểm cho phòng tự sinh — ĐỒNG BỘ CHẶT VỚI user.rank DO AI CHỐT
@@ -302,10 +324,28 @@
       || extractTargetRank(rawRoot && Array.isArray(rawRoot.team) && rawRoot.team[0] && rawRoot.team[0].role);
     const parsedTargetRank = rawTarget ? Math.max(1, Math.min(totalAliveNow, rawTarget)) : null;
 
-    const explicitAboveCount = explicitAliveNPCs.filter(function (id) {
+    const explicitStrictlyAbove = explicitAliveNPCs.filter(function (id) {
       const rm = map[id];
-      return rm.score > userScore || (rm.score === userScore && (rm.creditsNum || 0) >= userCredits);
+      return rm.score > userScore || (rm.score === userScore && (rm.creditsNum || 0) > userCredits);
     }).length;
+
+    const explicitTied = explicitAliveNPCs.filter(function (id) {
+      const rm = map[id];
+      return rm.score === userScore && (rm.creditsNum || 0) === userCredits;
+    });
+
+    let explicitAboveCount;
+    if (isEarlyCap) {
+      explicitAboveCount = explicitStrictlyAbove + explicitTied.length;
+    } else if (parsedTargetRank != null) {
+      const slotsForTiedAbove = Math.max(0, (parsedTargetRank - 1) - explicitStrictlyAbove);
+      explicitTied.forEach(function (id, i) {
+        map[id]._pos = i < slotsForTiedAbove ? -1 : 1;
+      });
+      explicitAboveCount = explicitStrictlyAbove + Math.min(explicitTied.length, slotsForTiedAbove);
+    } else {
+      explicitAboveCount = explicitStrictlyAbove + explicitTied.length;
+    }
 
     const aliveFillers = fillerIds.filter(function (id) { return map[id].alive; });
     aliveFillers.sort(function (a, b) {
@@ -315,8 +355,8 @@
     if (parsedTargetRank != null && userScore > 0) {
       const desiredAbove = Math.max(explicitAboveCount, Math.min(totalAliveNow - 1, parsedTargetRank - 1));
       const fillersAboveCount = Math.min(aliveFillers.length, Math.max(0, desiredAbove - explicitAboveCount));
-      const upperHi = Math.max(userScore, fillerMaxScore);
-      const lowerHi = userScore > minScore ? userScore - 1 : userScore;
+      const upperHi = Math.max(userScore, upperFillerMax);
+      const lowerHi = Math.max(minScore, lowerFillerMax);
 
       aliveFillers.forEach(function (id, idx) {
         const rm = map[id];
@@ -338,36 +378,39 @@
         rm.sub = rm.creditsNum + " H.phần";
       });
     } else {
+      const fallbackMax = Math.max(minScore, upperFillerMax);
       aliveFillers.forEach(function (id) {
         const rm = map[id];
         const u = (hashNum("S-" + id) % 10000) / 10000;
         const skewed = Math.pow(u, 2.2);
-        const sc = Math.round(minScore + skewed * Math.max(0, fillerMaxScore - minScore));
-        rm.score = Math.max(minScore, Math.min(fillerMaxScore, sc));
+        const sc = Math.round(minScore + skewed * Math.max(0, fallbackMax - minScore));
+        rm.score = Math.max(minScore, Math.min(fallbackMax, sc));
         rm.creditsNum = calcCredits(rm.score);
         rm.sub = rm.creditsNum + " H.phần";
       });
     }
 
-    // 5) Bảo toàn luật >= 2 NPC dẫn đầu nhưng không bao giờ vượt trần ceilingScore
+    // 5) GĐ0 (<= 3 Học phần): giữ >= 2 NPC dẫn đầu | GĐ1+ (>= 4 Học phần): mở cạnh tranh tự do lên #1/#2
     const list = order.map(function (id) { return map[id]; });
-    const aboveOrTiedAtTop = list.filter(function (r) {
-      return !r.isUser && r.alive && (
-        r.score > userScore ||
-        (r.score === userScore && (r.creditsNum || 0) >= userCredits && r._pos !== 1)
-      );
-    });
-    if (aboveOrTiedAtTop.length < 2) {
-      const needTop = 2 - aboveOrTiedAtTop.length;
-      const candidates = list
-        .filter(function (r) { return !r.isUser && r.alive && !r.explicit && aboveOrTiedAtTop.indexOf(r) === -1; })
-        .sort(function (a, b) { return b.score - a.score; });
-      for (let k = 0; k < needTop && k < candidates.length; k++) {
-        const bumped = Math.min(ceilingScore, Math.max(userScore, ceilingScore - k));
-        candidates[k].score = bumped;
-        candidates[k].creditsNum = Math.max(bumped === userScore ? userCredits : 1, calcCredits(bumped));
-        candidates[k].sub = candidates[k].creditsNum + " H.phần";
-        candidates[k]._pos = -1;
+    if (isEarlyCap) {
+      const aboveOrTiedAtTop = list.filter(function (r) {
+        return !r.isUser && r.alive && (
+          r.score > userScore ||
+          (r.score === userScore && (r.creditsNum || 0) >= userCredits && r._pos !== 1)
+        );
+      });
+      if (aboveOrTiedAtTop.length < 2) {
+        const needTop = 2 - aboveOrTiedAtTop.length;
+        const candidates = list
+          .filter(function (r) { return !r.isUser && r.alive && !r.explicit && aboveOrTiedAtTop.indexOf(r) === -1; })
+          .sort(function (a, b) { return b.score - a.score; });
+        for (let k = 0; k < needTop && k < candidates.length; k++) {
+          const bumped = Math.min(ceilingScore, Math.max(userScore, ceilingScore - k));
+          candidates[k].score = bumped;
+          candidates[k].creditsNum = Math.max(bumped === userScore ? userCredits : 1, calcCredits(bumped));
+          candidates[k].sub = candidates[k].creditsNum + " H.phần";
+          candidates[k]._pos = -1;
+        }
       }
     }
 
