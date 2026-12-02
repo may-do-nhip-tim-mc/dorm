@@ -30,7 +30,7 @@
   }
 
   function extractRoomId(str) {
-    const m = String(str || "").match(/\b(\d{3})\b/);
+    const m = String(str || "").match(/(?:^|[^\d])(\d{3})(?!\d)/);
     return m ? m[1] : "";
   }
 
@@ -78,10 +78,36 @@
       }
     }
 
+    function replaceSlotOnFloor(fl, newId) {
+      for (let r = 20; r >= 1; r--) {
+        const cand = String(fl * 100 + r);
+        if (cand !== userRoomId && map[cand] && !map[cand].explicit) {
+          const idx = order.indexOf(cand);
+          if (idx !== -1) {
+            delete map[cand];
+            order[idx] = newId;
+            return;
+          }
+        }
+      }
+      order.push(newId);
+    }
+
     function parseCreditVal(subStr, fallbackCr) {
-      const m = String(subStr || "").match(/(\d+)\s*(?:hp|h\.?\s*phần|học\s*phần|tc)/i);
-      if (m) return Math.max(0, parseInt(m[1], 10));
+      const s = String(subStr || "").trim();
+      if (!s) return fallbackCr;
+      if (/^\d{1,3}$/.test(s)) return Math.max(0, parseInt(s, 10));
+      const m1 = s.match(/(\d+)\s*(?:hp|h\.?\s*phần|học\s*phần|tc)/i);
+      if (m1) return Math.max(0, parseInt(m1[1], 10));
+      const m2 = s.match(/(?:hp|h\.?\s*phần|học\s*phần|tc)\s*[:=]?\s*(\d+)/i);
+      if (m2) return Math.max(0, parseInt(m2[1], 10));
       return fallbackCr;
+    }
+
+    function isPlausibleCredit(c) {
+      if (c == null || c < 1 || c > 100) return false;
+      if (userCredits < 50 && c >= 90) return false; // Chỉ loại lỗi ghi nhầm Máu (90-105 HP) khi chưa tới cuối game
+      return true;
     }
 
     const userRoomId = extractRoomId(user && user.dorm) || "407";
@@ -142,14 +168,7 @@
 
       if (!map[item.id]) {
         const fl = Math.min(5, Math.max(1, parseInt(item.id.charAt(0), 10) || 1));
-        const replaceId = String(fl * 100 + 20);
-        const idx = order.indexOf(replaceId);
-        if (idx !== -1 && replaceId !== userRoomId) {
-          delete map[replaceId];
-          order[idx] = item.id;
-        } else {
-          order.push(item.id);
-        }
+        replaceSlotOnFloor(fl, item.id);
         map[item.id] = {
           id: item.id,
           floor: fl,
@@ -176,14 +195,7 @@
     // Anchor user's solo room — luôn đồng bộ đúng userCredits (chống lỗi 100 HP)
     if (!map[userRoomId]) {
       const fl = Math.min(5, Math.max(1, parseInt(userRoomId.charAt(0), 10) || 4));
-      const replaceId = String(fl * 100 + 7);
-      const idx = order.indexOf(replaceId);
-      if (idx !== -1) {
-        delete map[replaceId];
-        order[idx] = userRoomId;
-      } else {
-        order.push(userRoomId);
-      }
+      replaceSlotOnFloor(fl, userRoomId);
       map[userRoomId] = {
         id: userRoomId,
         floor: fl,
@@ -200,7 +212,7 @@
       u.isUser = true;
       u.alive = true;
       if (u.score == null) u.score = defaultUserScore;
-      if (u.creditsNum == null || u.creditsNum < 0 || u.creditsNum > Math.min(100, userCredits + 5)) {
+      if (u.creditsNum == null || u.creditsNum < 0 || (u.creditsNum > 0 && !isPlausibleCredit(u.creditsNum))) {
         u.creditsNum = userCredits;
       }
       u.sub = u.creditsNum + " H.phần";
@@ -244,7 +256,7 @@
     let maxCredits = Math.max(1, userCredits);
     explicitAliveNPCs.forEach(function (id) {
       const c = map[id].creditsNum;
-      if (c != null && c >= 1 && c <= maxPlausibleCredits) {
+      if (isPlausibleCredit(c)) {
         if (c > maxCredits) maxCredits = c;
       }
     });
@@ -259,7 +271,9 @@
       ? Math.max(explicitMaxScore, userScore)
       : Math.max(naturalCap, userScore + (userScore < naturalCap ? 2 : 0));
 
-    const minScore = Math.max(1, Math.min(userScore > 0 ? userScore : 4, maxCredits * 4));
+    const minScore = maxCredits <= 1
+      ? 4
+      : Math.max(4, Math.min(userScore > 0 ? userScore : 10, Math.round(ceilingScore * 0.18)));
 
     function calcCredits(sc) {
       if (maxCredits <= 1) return 1;
@@ -272,7 +286,7 @@
     explicitAliveNPCs.forEach(function (id) {
       const rm = map[id];
       if (rm.score == null) rm.score = Math.max(minScore, Math.round(ceilingScore * 0.5));
-      if (rm.creditsNum == null || rm.creditsNum < 1 || rm.creditsNum > maxPlausibleCredits) {
+      if (!isPlausibleCredit(rm.creditsNum)) {
         rm.creditsNum = calcCredits(rm.score);
       }
       rm.sub = rm.creditsNum + " H.phần";
@@ -305,11 +319,12 @@
       upperFillerMax = Math.max(naturalCap - 2, ceilingScore, userScore + 2);
     }
 
-    // Trần cho phòng tự sinh nằm DƯỚI User (giữ nguyên Top 2-3 mà AI khai báo khi User lên #1 ở GĐ1+)
+    // Bảo vệ tối đa 5 NPC explicit xếp dưới User để phòng tự sinh không nhảy chen vào giữa nhóm cùng hội
     let lowerFillerMax = userScore > minScore ? userScore - 1 : userScore;
-    if (explicitBelowList.length >= 2) {
-      const lowestTopBelow = explicitBelowList[Math.min(2, explicitBelowList.length) - 1].score;
-      lowerFillerMax = Math.max(minScore, Math.min(lowerFillerMax, lowestTopBelow - (lowestTopBelow - minScore >= 2 ? 1 : 0)));
+    if (explicitBelowList.length >= 1) {
+      const guardIdx = Math.min(4, explicitBelowList.length - 1);
+      const lowestGuarded = explicitBelowList[guardIdx].score;
+      lowerFillerMax = Math.max(minScore, Math.min(lowerFillerMax, lowestGuarded - (lowestGuarded - minScore >= 2 ? 1 : 0)));
     }
 
     // 4) Phân phối điểm cho phòng tự sinh — ĐỒNG BỘ CHẶT VỚI user.rank DO AI CHỐT
@@ -1365,8 +1380,8 @@
 
       // === TAB 07 INTERACTIVITY ===
       const detailEl = root.querySelector("#h-room-detail");
-      function bindRoomSelection() {
-        root.querySelectorAll("[data-rid]").forEach(function (el) {
+      function bindRoomSelection(scope) {
+        (scope || root).querySelectorAll("[data-rid]").forEach(function (el) {
           el.addEventListener("click", function () {
             const rid = el.getAttribute("data-rid");
             const rm = hub.byId[rid];
@@ -1379,7 +1394,7 @@
           });
         });
       }
-      bindRoomSelection();
+      bindRoomSelection(root);
 
       const viewGrid = root.querySelector("#h-view-grid");
       const viewRank = root.querySelector("#h-view-rank");
@@ -1416,7 +1431,7 @@
           btn.classList.add("active");
           if (rankTbody) {
             rankTbody.innerHTML = buildRankRows(btn.dataset.rf);
-            bindRoomSelection();
+            bindRoomSelection(rankTbody);
           }
         });
       });
