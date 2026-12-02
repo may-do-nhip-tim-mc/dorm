@@ -252,7 +252,6 @@
     });
 
     // 1) Trần Học phần hợp lệ: sửa lỗi Math.max -> Math.min để loại sạch các giá trị ghi nhầm Máu (100/105 HP)
-    const maxPlausibleCredits = Math.min(100, Math.max(1, userCredits) + 5);
     let maxCredits = Math.max(1, userCredits);
     explicitAliveNPCs.forEach(function (id) {
       const c = map[id].creditsNum;
